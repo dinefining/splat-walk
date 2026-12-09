@@ -37,7 +37,11 @@
         <button id="saveBtn" class="t">save</button>
         <button id="clearBtn" class="t">clear</button>
       </div>
-      <button id="modeBtn" class="t">accumulate</button>
+      <div id="bottomleft">
+        <button id="colourBtn" class="t">true colour</button>
+        <button id="lookBtn" class="t">dots</button>
+        <button id="modeBtn" class="t">accumulate</button>
+      </div>
       <button id="eyeBtn" class="t" aria-label="toggle camera feed">
         <svg id="eyeOn" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6">
           <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7S1.5 12 1.5 12z"/>
@@ -57,7 +61,10 @@
       <div class="card">
         <p>Your phone's AR tracking knows where the camera is. Its depth sensor knows how far away each point is. The camera knows what colour it is.</p>
         <p>Ten times a second those samples become soft splats, pinned in space. Walk around and the room fills in. Tap the eye to drop the camera feed: you're standing inside what you made.</p>
-        <p>hold: pause · pinch: splat size<br>mode label: accumulate / memory / torch / still</p>
+        <p>hold: pause · pinch: splat size<br>
+          mode: accumulate / memory / torch / still<br>
+          look: dots / pixels / soft<br>
+          colour: true colour / time / depth / height / gradient map</p>
         <p><a href="https://ravipopat.info/maybe-machines" target="_blank" rel="noopener">A Maybe Machine by Ravi Popat</a></p>
         <p class="dim">tap to close</p>
       </div>

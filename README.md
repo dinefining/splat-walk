@@ -56,6 +56,18 @@ On first start Chrome asks for camera permission and may ask you to install or u
   - **memory**: splats age. New ones are small and sharp; over a minute they swell and soften. Looking at an area again refreshes it.
   - **torch**: only the circle in the middle of the screen captures. Sweep the phone to paint.
   - **still**: splats need to be confirmed again and again (same voxel, similar colour) to become solid. If the depth sensor later sees *through* a splat, it loses stability and dies, so anything that moves keeps breaking apart.
+- **Look** (above the mode label), tap to cycle the splat shape:
+  - **dots**: hard-edged round dots, depth-tested and drawn at full screen resolution. Crisp at any distance, with small gaps like pointillism. This is the default.
+  - **pixels**: hard squares that tile into a blocky, voxel-like surface.
+  - **soft**: the original Gaussian splats, blended with no sorting. Dreamier and blurrier.
+  In dots and pixels, fading (memory mode, still mode's doubt) drops whole splats instead of making them see-through, so the shapes stay sharp.
+- **Colour** (top of the bottom-left stack), tap to cycle where colour comes from:
+  - **true colour**: the camera.
+  - **time**: when you last looked at each spot, as a looping gradient. Your path through the room shows up as bands.
+  - **depth**: distance from the phone *right now*, near = cream, far = indigo. The whole world re-colours as you walk.
+  - **height**: contour bands every 40 cm, like a topographic map.
+  - **gradient map**: the camera's brightness mapped onto the indigo → rose → amber → cream gradient.
+  Colour modes are visual only; `.ply` export always saves true colour.
 - **Eye** (bottom right): turns the camera feed off, leaving the splats on black.
 - **Readout** (top left): `84,213 splats · accumulate · capturing`.
 - **clear** (top right): tap twice to clear.
@@ -84,7 +96,9 @@ Others:
 
 - `MAX_DEPTH` (4 m), `MIN_DEPTH`: depth range kept.
 - `MAX_SPLATS` (300,000): when full, the oldest splats are recycled.
-- `RENDER_SCALE` (0.65): resolution of the order-independent-transparency buffers. Lower is faster; splats are soft, so 0.5 is usually fine.
+- `RENDER_SCALE` (1.0): resolution of the blend buffers for the **soft** look only. Lower is faster but blurrier. Dots and pixels always draw at full resolution.
+- `COLOR_SIZE` (256): resolution of the camera image read back for colours. Higher gives each splat a more accurate colour.
+- `LOOKS` / `COLOURS` (just below `CONFIG`): the shape list and per-shape size. Raise a look's `size` to close the gaps between dots.
 - `SPLAT_OVERLAP`: splat radius relative to sample spacing.
 - `TORCH_RADIUS`, `MEMORY_SECONDS`, `STILL_CARVE_PER_CAPTURE`, `STILL_COLOR_TOL`: mode behaviour.
 - `DEPTH_FLIP_Y` / `CAMERA_FLIP_Y`: if a particular device shows geometry or colours flipped top-to-bottom relative to the real world, toggle these.

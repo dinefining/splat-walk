@@ -90,12 +90,16 @@ a { color: inherit; }
 #saveMenu { display: inline-flex; }
 #saveMenu button { opacity: 0.85; }
 
-#modeBtn {
+#bottomleft {
   position: absolute;
   left: calc(env(safe-area-inset-left) + var(--pad) - 10px);
   bottom: calc(env(safe-area-inset-bottom) + var(--pad));
-  font-size: 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
 }
+#bottomleft button { font-size: 20px; padding: 3px 10px; opacity: 0.8; }
+#modeBtn { font-size: 22px !important; opacity: 1 !important; }
 #eyeBtn {
   position: absolute;
   right: calc(env(safe-area-inset-right) + var(--pad) - 10px);

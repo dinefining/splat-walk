@@ -14,9 +14,9 @@ const CONFIG = {
   MIN_DEPTH: 0.15,         // metres
   MAX_DEPTH: 4.0,          // metres; farther samples are skipped
   MAX_SPLATS: 300000,
-  COLOR_SIZE: 160,         // long side (px) of the camera image read back for colours
+  COLOR_SIZE: 256,         // long side (px) of the camera image read back for colours
   SPLAT_OVERLAP: 0.8,      // splat radius as a fraction of sample spacing
-  RENDER_SCALE: 0.65,      // resolution of the splat buffers relative to the screen
+  RENDER_SCALE: 1.0,       // 'soft' look: resolution of the blend buffers (lower = faster, blurrier)
   TORCH_RADIUS: 0.17,      // torch beam radius, fraction of screen height
   MEMORY_SECONDS: 60,      // how long memory mode takes to fully soften a splat
   STILL_CARVE_PER_CAPTURE: 25000, // still mode: splats checked against free space per capture
@@ -27,6 +27,15 @@ const CONFIG = {
 
 const MODES = ['accumulate', 'memory', 'torch', 'still'];
 const M_MEMORY = 1, M_TORCH = 2, M_STILL = 3;
+
+// look = splat shape. shape id 0 = soft gaussian, 1 = round dot, 2 = square.
+const LOOKS = [
+  { name: 'dots', shape: 1, size: 0.62 },
+  { name: 'pixels', shape: 2, size: 0.62 },
+  { name: 'soft', shape: 0, size: 1.0 },
+];
+// colour = where each splat's colour comes from.
+const COLOURS = ['true colour', 'time', 'depth', 'height', 'gradient map'];
 
 // ---------------------------------------------------------------------------
 // DOM
@@ -41,6 +50,8 @@ const unsupportedEl = $('unsupported');
 const lineEl = $('line');
 const readoutEl = $('readout');
 const modeBtn = $('modeBtn');
+const lookBtn = $('lookBtn');
+const colourBtn = $('colourBtn');
 const eyeBtn = $('eyeBtn');
 const clearBtn = $('clearBtn');
 const saveBtn = $('saveBtn');
@@ -53,6 +64,8 @@ const infoEl = $('info');
 // State
 // ---------------------------------------------------------------------------
 let mode = 0;
+let look = 0;
+let colour = 0;
 let feedOn = true;
 let paused = false;          // tap-and-hold
 let sizeScale = 1;           // pinch
@@ -200,7 +213,7 @@ function clearAll() {
 // ---------------------------------------------------------------------------
 let canvas, gl, renderer;
 let splatGeo, posAttr, colAttr, miscAttr;
-let splatScene, splatMesh, splatCam, splatMat;
+let splatScene, splatMesh, splatCam, softMat, opaqueMat;
 let compScene, compMat, orthoCam;
 let oitRT = null, useOIT = false;
 let xrRT;
@@ -210,13 +223,16 @@ const uniforms = {
   uMode: { value: 0 },
   uPx: { value: 500 },
   uMemory: { value: CONFIG.MEMORY_SECONDS },
+  uShape: { value: 1 },
+  uShapeSize: { value: 1 },
+  uColour: { value: 0 },
 };
 
 const SPLAT_VS = /* glsl */`
 precision highp float;
 uniform mat4 modelViewMatrix;
 uniform mat4 projectionMatrix;
-uniform float uNow, uScale, uMode, uPx, uMemory;
+uniform float uNow, uScale, uMode, uPx, uMemory, uShapeSize, uColour;
 in vec3 position;
 in vec3 iPos;
 in vec4 iCol;
@@ -226,14 +242,29 @@ out vec3 vCol;
 out float vA;
 out float vSharp;
 out float vZ;
+out float vSeed;
+
+// gradient map: deep indigo -> violet -> rose -> amber -> cream
+vec3 grad(float t) {
+  t = clamp(t, 0.0, 1.0) * 4.0;
+  vec3 c0 = vec3(0.04, 0.03, 0.20), c1 = vec3(0.42, 0.12, 0.50), c2 = vec3(0.89, 0.27, 0.42);
+  vec3 c3 = vec3(1.00, 0.70, 0.36), c4 = vec3(1.00, 0.96, 0.84);
+  if (t < 1.0) return mix(c0, c1, t);
+  if (t < 2.0) return mix(c1, c2, t - 1.0);
+  if (t < 3.0) return mix(c2, c3, t - 2.0);
+  return mix(c3, c4, t - 3.0);
+}
+// cyclic version: runs up the gradient and back down, so it can loop forever
+vec3 gradLoop(float t) { return grad(0.5 - 0.5 * cos(6.2831853 * t)); }
+
 void main() {
-  vC = position.xy; vCol = iCol.rgb; vA = 0.0; vSharp = 4.0; vZ = 1.0;
+  vC = position.xy; vCol = iCol.rgb; vA = 0.0; vSharp = 4.0; vZ = 1.0; vSeed = iMisc.w;
   float size = iMisc.x;
   if (size <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
   float age = max(uNow - iMisc.y, 0.0);
   float stab = iMisc.z;
   float seed = iMisc.w;
-  float s = size * uScale;
+  float s = size * uScale * uShapeSize;
   float a = 0.9;
   float sharp = 4.0;
   vec3 p = iPos;
@@ -255,16 +286,31 @@ void main() {
   if (px < 0.8) { float k = px / 0.8; a *= k * k; s = 0.8 * z / uPx; }
   mv.xy += position.xy * s;
   gl_Position = projectionMatrix * mv;
+
+  // colour source
+  vec3 col = iCol.rgb;
+  if (uColour > 0.5 && uColour < 1.5) {          // time: when you last looked, as a looping gradient
+    col = gradLoop(iMisc.y / 30.0);
+  } else if (uColour > 1.5 && uColour < 2.5) {   // depth: distance from the phone right now
+    col = grad(1.0 - clamp((z - 0.3) / 3.5, 0.0, 1.0));
+  } else if (uColour > 2.5 && uColour < 3.5) {   // height: contour bands every 40 cm
+    col = gradLoop(iPos.y / 0.4);
+  } else if (uColour > 3.5) {                    // gradient map of the camera's brightness
+    col = grad(dot(iCol.rgb, vec3(0.299, 0.587, 0.114)) * 1.15);
+  }
+  vCol = col;
   vA = a; vSharp = sharp; vZ = z;
 }`;
 
 const SPLAT_FS = /* glsl */`
 precision highp float;
+uniform float uShape;
 in vec2 vC;
 in vec3 vCol;
 in float vA;
 in float vSharp;
 in float vZ;
+in float vSeed;
 #ifdef OIT
 layout(location = 0) out vec4 oAccum;
 layout(location = 1) out vec4 oReveal;
@@ -273,6 +319,14 @@ layout(location = 0) out vec4 oColor;
 #endif
 void main() {
   float r2 = dot(vC, vC);
+#ifdef OPAQUE
+  // hard-edged shapes, depth-tested, no blending: crisp at any distance.
+  // "transparency" (memory fade, still-mode doubt) drops whole splats instead.
+  if (uShape < 1.5 && r2 > 1.0) discard;                // dots: circle; pixels: full square
+  if (vA < vSeed * 0.9) discard;
+  oColor = vec4(vCol, 1.0);
+  return;
+#endif
   if (r2 > 1.0) discard;
   float a = min(vA * exp(-r2 * vSharp), 0.98);
   if (a < 0.003) discard;
@@ -334,7 +388,8 @@ function initGraphics() {
   splatGeo.setAttribute('iMisc', miscAttr);
   splatGeo.instanceCount = 0;
 
-  splatMat = new THREE.RawShaderMaterial({
+  // 'soft' look: gaussian splats, order-independent transparency
+  softMat = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
     vertexShader: SPLAT_VS,
     fragmentShader: SPLAT_FS,
@@ -348,8 +403,20 @@ function initGraphics() {
     blendSrc: THREE.OneFactor,
     blendDst: useOIT ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor,
   });
+  // 'dots' / 'pixels': hard shapes, depth-tested, drawn straight to the screen at full resolution
+  opaqueMat = new THREE.RawShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: SPLAT_VS,
+    fragmentShader: SPLAT_FS,
+    uniforms,
+    defines: { OPAQUE: '' },
+    transparent: false,
+    depthTest: true,
+    depthWrite: true,
+    blending: THREE.NoBlending,
+  });
 
-  splatMesh = new THREE.Mesh(splatGeo, splatMat);
+  splatMesh = new THREE.Mesh(splatGeo, opaqueMat);
   splatMesh.frustumCulled = false;
   splatMesh.matrixAutoUpdate = false;
   splatScene = new THREE.Scene();
@@ -670,35 +737,45 @@ function onFrame(t, frame) {
   splatCam.matrixWorld.fromArray(view.transform.matrix);
   splatCam.matrixWorldInverse.fromArray(view.transform.inverse.matrix);
 
+  const L = LOOKS[look];
+  const soft = L.shape === 0;
+  const viaOIT = soft && useOIT;
+  splatMesh.material = soft ? softMat : opaqueMat;
   uniforms.uNow.value = now;
   uniforms.uScale.value = sizeScale;
   uniforms.uMode.value = mode;
-  const scale = useOIT ? CONFIG.RENDER_SCALE : 1;
+  uniforms.uShape.value = L.shape;
+  uniforms.uShapeSize.value = L.size;
+  uniforms.uColour.value = colour;
+  const scale = viaOIT ? CONFIG.RENDER_SCALE : 1;
   uniforms.uPx.value = view.projectionMatrix[5] * vp.height * 0.5 * scale;
 
-  if (useOIT) {
+  if (viaOIT) {
     ensureOIT(vp.width * scale, vp.height * scale);
     renderer.setRenderTarget(oitRT);
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, false, false);
     renderer.render(splatScene, splatCam);
-    renderer.setRenderTarget(xrRT);
-    renderer.setClearColor(0x000000, feedOn ? 0 : 1);
-    renderer.clear(true, false, false);
-    renderer.render(compScene, orthoCam);
-  } else {
-    renderer.setRenderTarget(xrRT);
-    renderer.setClearColor(0x000000, feedOn ? 0 : 1);
-    renderer.clear(true, false, false);
-    renderer.render(splatScene, splatCam);
   }
+  drawSplatsTo(xrRT, feedOn ? 0 : 1, viaOIT);
 
   if (wantSnap) {
     snapRequested = false;
-    snapshot(view, vp, camTex);
+    snapshot(view, vp, camTex, viaOIT);
   }
 
   updateHud(t);
+}
+
+// Final splat image onto a target: either the resolved OIT buffers, or the
+// splats themselves (hard shapes with a depth buffer, or the unsorted fallback).
+function drawSplatsTo(target, clearAlpha, viaOIT) {
+  renderer.setRenderTarget(target);
+  renderer.setClearColor(0x000000, clearAlpha);
+  renderer.state.buffers.depth.setMask(true);   // three's clear() doesn't force this
+  renderer.clear(true, true, false);
+  if (viaOIT) renderer.render(compScene, orthoCam);
+  else renderer.render(splatScene, splatCam);
 }
 
 // ---------------------------------------------------------------------------
@@ -727,7 +804,7 @@ async function startXR() {
     if (s.depthUsage && s.depthUsage !== 'cpu-optimized') throw new Error('cpu depth unavailable');
     depthFormat = s.depthDataFormat || 'luminance-alpha';
     binding = new XRWebGLBinding(s, gl);
-    s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl, { antialias: false, depth: false, alpha: true }) });
+    s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl, { antialias: false, depth: true, alpha: true }) });
     refSpace = await s.requestReferenceSpace('local');
   } catch (e) {
     console.warn(e);
@@ -780,6 +857,8 @@ function toast(msg, ms = 1400) {
 
 function applyMode() {
   modeBtn.textContent = MODES[mode];
+  lookBtn.textContent = LOOKS[look].name;
+  colourBtn.textContent = COLOURS[colour];
   torchEl.classList.toggle('on', mode === M_TORCH);
   const d = Math.round(2 * CONFIG.TORCH_RADIUS * window.innerHeight);
   torchEl.style.width = torchEl.style.height = `${d}px`;
@@ -791,6 +870,8 @@ for (const b of document.querySelectorAll('#hud button, .info-btn')) b.addEventL
 appEl.addEventListener('beforexrselect', (e) => e.preventDefault());
 
 modeBtn.addEventListener('click', () => { mode = (mode + 1) % MODES.length; applyMode(); });
+lookBtn.addEventListener('click', () => { look = (look + 1) % LOOKS.length; applyMode(); });
+colourBtn.addEventListener('click', () => { colour = (colour + 1) % COLOURS.length; applyMode(); });
 
 eyeBtn.addEventListener('click', () => {
   feedOn = !feedOn;
@@ -916,14 +997,10 @@ function exportPLY() {
 }
 
 // PNG of the current view: camera image (if the feed is on) with the splats composited over it.
-function snapshot(view, vp, camTex) {
+function snapshot(view, vp, camTex, viaOIT) {
   const w = vp.width, h = vp.height;
-  const rt = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, stencilBuffer: false });
-  renderer.setRenderTarget(rt);
-  renderer.setClearColor(0x000000, 0);
-  renderer.clear(true, false, false);
-  if (useOIT) renderer.render(compScene, orthoCam);
-  else renderer.render(splatScene, splatCam);
+  const rt = new THREE.WebGLRenderTarget(w, h, { depthBuffer: true, stencilBuffer: false });
+  drawSplatsTo(rt, 0, viaOIT);
   const splatPix = new Uint8Array(w * h * 4);
   renderer.readRenderTargetPixels(rt, 0, 0, w, h, splatPix);
   rt.dispose();
