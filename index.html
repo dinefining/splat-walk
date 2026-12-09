@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#000000">
+  <title>Splat Walk</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=VT323&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- #app is the dom-overlay root: everything visible in AR lives inside it -->
+  <div id="app">
+
+    <!-- before AR -->
+    <section id="start">
+      <p id="line" class="t">walk slowly. point at things.</p>
+      <button id="startBtn" class="t boxed" disabled>start</button>
+      <button id="startSave" class="t" hidden>save .ply</button>
+      <p id="unsupported" class="t" hidden></p>
+    </section>
+
+    <!-- in AR -->
+    <section id="hud" hidden>
+      <div id="torch"></div>
+      <div id="topleft">
+        <span id="readout" class="t">0 splats · accumulate · capturing</span>
+        <button id="infoBtnHud" class="t info-btn" aria-label="about">i</button>
+      </div>
+      <div id="topright">
+        <span id="saveMenu" hidden>
+          <button id="savePly" class="t">.ply</button>
+          <button id="savePng" class="t">.png</button>
+        </span>
+        <button id="saveBtn" class="t">save</button>
+        <button id="clearBtn" class="t">clear</button>
+      </div>
+      <button id="modeBtn" class="t">accumulate</button>
+      <button id="eyeBtn" class="t" aria-label="toggle camera feed">
+        <svg id="eyeOn" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7S1.5 12 1.5 12z"/>
+          <circle cx="12" cy="12" r="3.2"/>
+        </svg>
+        <svg id="eyeOff" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" hidden>
+          <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7S1.5 12 1.5 12z"/>
+          <path d="M3 3l18 18"/>
+        </svg>
+      </button>
+      <div id="toast" class="t"></div>
+    </section>
+
+    <button id="infoBtnStart" class="t info-btn" aria-label="about">i</button>
+
+    <div id="info" hidden>
+      <div class="card">
+        <p>Your phone's AR tracking knows where the camera is. Its depth sensor knows how far away each point is. The camera knows what colour it is.</p>
+        <p>Ten times a second those samples become soft splats, pinned in space. Walk around and the room fills in. Tap the eye to drop the camera feed: you're standing inside what you made.</p>
+        <p>hold: pause · pinch: splat size<br>mode label: accumulate / memory / torch / still</p>
+        <p><a href="https://ravipopat.info/maybe-machines" target="_blank" rel="noopener">A Maybe Machine by Ravi Popat</a></p>
+        <p class="dim">tap to close</p>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
