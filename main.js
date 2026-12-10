@@ -16,6 +16,7 @@ const CONFIG = {
   MAX_SPLATS: 300000,
   COLOR_SIZE: 256,         // long side (px) of the camera image read back for colours
   SPLAT_OVERLAP: 0.8,      // splat radius as a fraction of sample spacing
+  CONTOUR_STRETCH: 2.2,    // 'contour' look: how far splats stretch along image edges
   RENDER_SCALE: 1.0,       // 'soft' look: resolution of the blend buffers (lower = faster, blurrier)
   TORCH_RADIUS: 0.17,      // torch beam radius, fraction of screen height
   MEMORY_SECONDS: 60,      // how long memory mode takes to fully soften a splat
@@ -28,8 +29,10 @@ const CONFIG = {
 const MODES = ['accumulate', 'memory', 'torch', 'still'];
 const M_MEMORY = 1, M_TORCH = 2, M_STILL = 3;
 
-// look = splat shape. shape id 0 = soft gaussian, 1 = round dot, 2 = square.
+// look = splat shape. shape id 0 = soft gaussian, 1 = round dot, 2 = square,
+// 3 = contour (ellipses lying on the surface, stretched along image edges).
 const LOOKS = [
+  { name: 'contour', shape: 3, size: 1.2 },
   { name: 'dots', shape: 1, size: 0.62 },
   { name: 'pixels', shape: 2, size: 0.62 },
   { name: 'soft', shape: 0, size: 1.0 },
@@ -89,6 +92,8 @@ const MAX = CONFIG.MAX_SPLATS;
 const sPos = new Float32Array(MAX * 3);
 const sCol = new Uint8Array(MAX * 4);
 const sMisc = new Float32Array(MAX * 4);   // radius (0 = dead), time, stability, seed
+const sAxA = new Float32Array(MAX * 3);    // splat axis along the contour (world, length = radius)
+const sAxB = new Float32Array(MAX * 3);    // splat axis across it
 const sCount = new Uint8Array(MAX);        // colour samples averaged
 const sKey = new Float64Array(MAX);
 const sHome = new Int32Array(MAX);
@@ -159,7 +164,7 @@ function allocSplat() {
 
 const INV_VOXEL = 1 / CONFIG.VOXEL;
 
-function addSample(x, y, z, r, g, b, radius, now) {
+function addSample(x, y, z, r, g, b, radius, ax, ay, az, bx, by, bz, now) {
   const ix = Math.floor(x * INV_VOXEL), iy = Math.floor(y * INV_VOXEL), iz = Math.floor(z * INV_VOXEL);
   if (ix <= -VOFF || ix >= VOFF || iy <= -VOFF || iy >= VOFF || iz <= -VOFF || iz >= VOFF) return;
   const home = (Math.imul(ix, 73856093) ^ Math.imul(iy, 19349663) ^ Math.imul(iz, 83492791)) & HMASK;
@@ -181,6 +186,11 @@ function addSample(x, y, z, r, g, b, radius, now) {
     sPos[p3 + 2] += (z - sPos[p3 + 2]) / n;
     sMisc[c4] = sMisc[c4] * 0.85 + radius * 0.15;
     sMisc[c4 + 1] = now;
+    // blend axes (a splat's axis and its negative are the same shape, so align signs first)
+    const sa = sAxA[p3] * ax + sAxA[p3 + 1] * ay + sAxA[p3 + 2] * az < 0 ? -0.3 : 0.3;
+    const sb = sAxB[p3] * bx + sAxB[p3 + 1] * by + sAxB[p3 + 2] * bz < 0 ? -0.3 : 0.3;
+    sAxA[p3] = sAxA[p3] * 0.7 + ax * sa; sAxA[p3 + 1] = sAxA[p3 + 1] * 0.7 + ay * sa; sAxA[p3 + 2] = sAxA[p3 + 2] * 0.7 + az * sa;
+    sAxB[p3] = sAxB[p3] * 0.7 + bx * sb; sAxB[p3 + 1] = sAxB[p3 + 1] * 0.7 + by * sb; sAxB[p3 + 2] = sAxB[p3 + 2] * 0.7 + bz * sb;
     const diff = (dr < 0 ? -dr : dr) + (dg < 0 ? -dg : dg) + (db < 0 ? -db : db);
     const st = sMisc[c4 + 2];
     sMisc[c4 + 2] = diff < CONFIG.STILL_COLOR_TOL ? Math.min(1, st + 0.12) : Math.max(0.02, st - 0.3);
@@ -194,6 +204,8 @@ function addSample(x, y, z, r, g, b, radius, now) {
   sKey[idx] = key; sHome[idx] = home;
   const c4 = idx * 4, p3 = idx * 3;
   sPos[p3] = x; sPos[p3 + 1] = y; sPos[p3 + 2] = z;
+  sAxA[p3] = ax; sAxA[p3 + 1] = ay; sAxA[p3 + 2] = az;
+  sAxB[p3] = bx; sAxB[p3 + 1] = by; sAxB[p3 + 2] = bz;
   sCol[c4] = r; sCol[c4 + 1] = g; sCol[c4 + 2] = b; sCol[c4 + 3] = 255;
   sMisc[c4] = radius; sMisc[c4 + 1] = now; sMisc[c4 + 2] = 0.25; sMisc[c4 + 3] = Math.random();
   sCount[idx] = 1;
@@ -212,7 +224,7 @@ function clearAll() {
 // Graphics setup
 // ---------------------------------------------------------------------------
 let canvas, gl, renderer;
-let splatGeo, posAttr, colAttr, miscAttr;
+let splatGeo, posAttr, colAttr, miscAttr, axAAttr, axBAttr;
 let splatScene, splatMesh, splatCam, softMat, opaqueMat;
 let compScene, compMat, orthoCam;
 let oitRT = null, useOIT = false;
@@ -232,9 +244,11 @@ const SPLAT_VS = /* glsl */`
 precision highp float;
 uniform mat4 modelViewMatrix;
 uniform mat4 projectionMatrix;
-uniform float uNow, uScale, uMode, uPx, uMemory, uShapeSize, uColour;
+uniform float uNow, uScale, uMode, uPx, uMemory, uShapeSize, uColour, uShape;
 in vec3 position;
 in vec3 iPos;
+in vec3 iAxA;
+in vec3 iAxB;
 in vec4 iCol;
 in vec4 iMisc;
 out vec2 vC;
@@ -243,6 +257,7 @@ out float vA;
 out float vSharp;
 out float vZ;
 out float vSeed;
+out float vSoft;
 
 // gradient map: deep indigo -> violet -> rose -> amber -> cream
 vec3 grad(float t) {
@@ -258,34 +273,44 @@ vec3 grad(float t) {
 vec3 gradLoop(float t) { return grad(0.5 - 0.5 * cos(6.2831853 * t)); }
 
 void main() {
-  vC = position.xy; vCol = iCol.rgb; vA = 0.0; vSharp = 4.0; vZ = 1.0; vSeed = iMisc.w;
+  vC = position.xy; vCol = iCol.rgb; vA = 0.0; vSharp = 4.0; vZ = 1.0; vSeed = iMisc.w; vSoft = 0.0;
   float size = iMisc.x;
   if (size <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
   float age = max(uNow - iMisc.y, 0.0);
   float stab = iMisc.z;
   float seed = iMisc.w;
-  float s = size * uScale * uShapeSize;
+  float grow = uScale * uShapeSize;
   float a = 0.9;
   float sharp = 4.0;
   vec3 p = iPos;
   if (uMode > 0.5 && uMode < 1.5) {            // memory: swell and soften with age
     float m = smoothstep(0.0, uMemory, age);
-    s *= 1.0 + 2.6 * m;
+    grow *= 1.0 + 2.6 * m;
     sharp = mix(5.0, 1.3, m);
     a *= mix(1.0, 0.5, m);
+    vSoft = m;
   } else if (uMode > 2.5) {                    // still: unconfirmed splats break apart
     float st = smoothstep(0.2, 0.85, stab);
     a *= mix(0.12, 1.0, st);
-    s *= mix(0.45, 1.0, st);
+    grow *= mix(0.45, 1.0, st);
     vec3 h = fract(vec3(seed * 127.1, seed * 311.7, seed * 74.7)) - 0.5;
     p += h * (1.0 - st) * 0.07 * (1.0 + 0.6 * sin(uNow * 7.0 + seed * 50.0));
   }
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   float z = max(-mv.z, 0.01);
-  float px = s * uPx / z;                      // radius in pixels
-  if (px < 0.8) { float k = px / 0.8; a *= k * k; s = 0.8 * z / uPx; }
-  mv.xy += position.xy * s;
-  gl_Position = projectionMatrix * mv;
+  if (uShape > 2.5) {
+    // contour: an ellipse lying on the surface, long axis along the image edge
+    vec3 A = iAxA * grow, B = iAxB * grow;
+    float px = max(length(A), length(B)) * uPx / z;
+    if (px < 0.8) { float k = px / 0.8; a *= k; float g = 0.8 / max(px, 1e-4); A *= g; B *= g; }
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p + position.x * A + position.y * B, 1.0);
+  } else {
+    float s = size * grow;
+    float px = s * uPx / z;                      // radius in pixels
+    if (px < 0.8) { float k = px / 0.8; a *= k * k; s = 0.8 * z / uPx; }
+    mv.xy += position.xy * s;
+    gl_Position = projectionMatrix * mv;
+  }
 
   // colour source
   vec3 col = iCol.rgb;
@@ -311,6 +336,7 @@ in float vA;
 in float vSharp;
 in float vZ;
 in float vSeed;
+in float vSoft;
 #ifdef OIT
 layout(location = 0) out vec4 oAccum;
 layout(location = 1) out vec4 oReveal;
@@ -328,11 +354,20 @@ void main() {
   return;
 #endif
   if (r2 > 1.0) discard;
-  float a = min(vA * exp(-r2 * vSharp), 0.98);
+  float a;
+  if (uShape > 2.5) {
+    // contour: flat solid core with a smooth rim (super-gaussian), so neighbours
+    // melt into one surface without the whole thing going blurry
+    float r4 = r2 * r2;
+    a = vA * mix(exp(-r4 * 4.0), exp(-r2 * 1.6), vSoft);
+  } else {
+    a = vA * exp(-r2 * vSharp);
+  }
+  a = min(a, 0.98);
   if (a < 0.003) discard;
 #ifdef OIT
   // weighted blended OIT: nearer splats weigh more; revealage stored as -log(1-a), summed
-  float w = clamp(1.0 / (0.001 + pow(vZ / 4.0, 3.0)), 0.01, 100.0);
+  float w = clamp(1.0 / (0.001 + pow(vZ / 4.0, 4.0)), 0.01, 300.0);
   oAccum = vec4(vCol * a, a) * w;
   oReveal = vec4(-log(1.0 - a), 0.0, 0.0, 0.0);
 #else
@@ -383,6 +418,10 @@ function initGraphics() {
   posAttr = new THREE.InstancedBufferAttribute(sPos, 3).setUsage(THREE.DynamicDrawUsage);
   colAttr = new THREE.InstancedBufferAttribute(sCol, 4, true).setUsage(THREE.DynamicDrawUsage);
   miscAttr = new THREE.InstancedBufferAttribute(sMisc, 4).setUsage(THREE.DynamicDrawUsage);
+  axAAttr = new THREE.InstancedBufferAttribute(sAxA, 3).setUsage(THREE.DynamicDrawUsage);
+  axBAttr = new THREE.InstancedBufferAttribute(sAxB, 3).setUsage(THREE.DynamicDrawUsage);
+  splatGeo.setAttribute('iAxA', axAAttr);
+  splatGeo.setAttribute('iAxB', axBAttr);
   splatGeo.setAttribute('iPos', posAttr);
   splatGeo.setAttribute('iCol', colAttr);
   splatGeo.setAttribute('iMisc', miscAttr);
@@ -395,6 +434,7 @@ function initGraphics() {
     fragmentShader: SPLAT_FS,
     uniforms,
     defines: useOIT ? { OIT: '' } : {},
+    side: THREE.DoubleSide,            // contour splats lie on surfaces, so they can face away
     transparent: true,
     depthTest: false,
     depthWrite: false,
@@ -410,6 +450,7 @@ function initGraphics() {
     fragmentShader: SPLAT_FS,
     uniforms,
     defines: { OPAQUE: '' },
+    side: THREE.DoubleSide,
     transparent: false,
     depthTest: true,
     depthWrite: true,
@@ -476,6 +517,7 @@ function ensureOIT(w, h) {
 function flushDirty() {
   if (!anyDirty) { splatGeo.instanceCount = high; return; }
   posAttr.clearUpdateRanges(); colAttr.clearUpdateRanges(); miscAttr.clearUpdateRanges();
+  axAAttr.clearUpdateRanges(); axBAttr.clearUpdateRanges();
   let c = 0;
   while (c < NCHUNKS) {
     if (!dirty[c]) { c++; continue; }
@@ -486,9 +528,12 @@ function flushDirty() {
     posAttr.addUpdateRange(start * 3, count * 3);
     colAttr.addUpdateRange(start * 4, count * 4);
     miscAttr.addUpdateRange(start * 4, count * 4);
+    axAAttr.addUpdateRange(start * 3, count * 3);
+    axBAttr.addUpdateRange(start * 3, count * 3);
     c = e;
   }
   posAttr.needsUpdate = true; colAttr.needsUpdate = true; miscAttr.needsUpdate = true;
+  axAAttr.needsUpdate = true; axBAttr.needsUpdate = true;
   splatGeo.instanceCount = high;
   anyDirty = false;
 }
@@ -580,6 +625,61 @@ function depthArray(info) {
   return depthArr;
 }
 
+// Per-capture state shared by the sampling helpers (kept module-level: no closures, no allocation).
+let cD = null, cDW = 0, cDH = 0, cRV = 0, cM = null, cFlipD = false;
+let cPix = null, cCW = 0, cCH = 0, cFlipC = false;
+let cIP = null, cT = null;
+let ox = 0, oy = 0, oz = 0;          // unproject() output (world space)
+
+// Depth in metres at normalized view (u, v), bilinear so surfaces don't stair-step
+// on the low-res depth map. At depth edges or holes it falls back to the nearest
+// texel so foreground and background are never blended into floating points.
+function depthAt(u, v) {
+  const dv = cFlipD ? 1 - v : v;
+  const nx = cM[0] * u + cM[4] * dv + cM[12];
+  const ny = cM[1] * u + cM[5] * dv + cM[13];
+  if (nx < 0 || ny < 0 || nx >= 1 || ny >= 1) return 0;
+  const fx = nx * cDW - 0.5, fy = ny * cDH - 0.5;
+  let x0 = Math.floor(fx), y0 = Math.floor(fy);
+  if (x0 < 0) x0 = 0; else if (x0 > cDW - 2) x0 = cDW - 2;
+  if (y0 < 0) y0 = 0; else if (y0 > cDH - 2) y0 = cDH - 2;
+  let tx = fx - x0, ty = fy - y0;
+  if (tx < 0) tx = 0; else if (tx > 1) tx = 1;
+  if (ty < 0) ty = 0; else if (ty > 1) ty = 1;
+  const i = y0 * cDW + x0;
+  const a = cD[i] * cRV, b = cD[i + 1] * cRV, c = cD[i + cDW] * cRV, d = cD[i + cDW + 1] * cRV;
+  const lo = Math.min(a, b, c, d), hi = Math.max(a, b, c, d);
+  if (!(lo > 0) || hi - lo > 0.06 + 0.06 * lo) {
+    return tx < 0.5 ? (ty < 0.5 ? a : c) : (ty < 0.5 ? b : d);
+  }
+  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+}
+
+// World position of the point at view (u, v) with z-depth d -> (ox, oy, oz).
+function unproject(u, v, d) {
+  const ndcX = 2 * u - 1, ndcY = 1 - 2 * v;
+  const hx = cIP[0] * ndcX + cIP[4] * ndcY - cIP[8] + cIP[12];
+  const hy = cIP[1] * ndcX + cIP[5] * ndcY - cIP[9] + cIP[13];
+  const hz = cIP[2] * ndcX + cIP[6] * ndcY - cIP[10] + cIP[14];
+  const k = -d / hz;
+  const vx = hx * k, vy = hy * k, vz = -d;
+  ox = cT[0] * vx + cT[4] * vy + cT[8] * vz + cT[12];
+  oy = cT[1] * vx + cT[5] * vy + cT[9] * vz + cT[13];
+  oz = cT[2] * vx + cT[6] * vy + cT[10] * vz + cT[14];
+}
+
+// Camera-image pixel index (RGBA) at view (u, v). Rows in cPix are bottom-up.
+function pixAt(u, v) {
+  let x = (u * cCW) | 0, y = ((cFlipC ? v : 1 - v) * cCH) | 0;
+  if (x < 0) x = 0; else if (x >= cCW) x = cCW - 1;
+  if (y < 0) y = 0; else if (y >= cCH) y = cCH - 1;
+  return (y * cCW + x) * 4;
+}
+function lumAt(u, v) {
+  const i = pixAt(u, v);
+  return cPix[i] * 0.299 + cPix[i + 1] * 0.587 + cPix[i + 2] * 0.114;
+}
+
 function capture(view, depth, camTex, now) {
   // 1. colours: camera image -> small framebuffer -> pixels
   const cam = view.camera;
@@ -592,24 +692,29 @@ function capture(view, depth, camTex, now) {
   }
   blitCamera(camTex, colorTarget);
   renderer.resetState();
-  const pix = colorTarget.pix;
+  cPix = colorTarget.pix; cCW = cw; cCH = ch; cFlipC = CONFIG.CAMERA_FLIP_Y;
 
   // 2. depth
   const data = depthArray(depth);
-  const dw = depth.width, dh = depth.height, rv = depth.rawValueToMeters;
-  const M = depth.normDepthBufferFromNormView.matrix;   // normalized view -> normalized depth buffer
+  cD = data; cDW = depth.width; cDH = depth.height; cRV = depth.rawValueToMeters;
+  cM = depth.normDepthBufferFromNormView.matrix;   // normalized view -> normalized depth buffer
+  cFlipD = CONFIG.DEPTH_FLIP_Y;
 
   // 3. camera geometry
   const P = view.projectionMatrix;
   invP.fromArray(P).invert();
-  const iP = invP.elements;
-  const T = view.transform.matrix;
+  cIP = invP.elements;
+  cT = view.transform.matrix;
+  const T = cT;
 
   const tanX = 1 / P[0], tanY = 1 / P[5];
   let cols, rows;
   if (tanX <= tanY) { cols = CONFIG.SAMPLES_ACROSS; rows = Math.round(cols * tanY / tanX); }
   else { rows = CONFIG.SAMPLES_ACROSS; cols = Math.round(rows * tanX / tanY); }
-  const radiusPerMetre = (2 * tanX / cols) * CONFIG.SPLAT_OVERLAP;  // farther = larger
+  const du = 1 / cols, dvs = 1 / rows;
+  const cellPerMetre = 2 * tanX / cols;              // world size of one grid cell at 1 m
+  const ov = CONFIG.SPLAT_OVERLAP;
+  const stretch = CONFIG.CONTOUR_STRETCH;
 
   jitterN++;
   const jx = (0.5 + jitterN * 0.7548776662466927) % 1;
@@ -619,42 +724,63 @@ function capture(view, depth, camTex, now) {
   const aspect = tanX / tanY;
   const tr2 = CONFIG.TORCH_RADIUS * CONFIG.TORCH_RADIUS;
   const minD = CONFIG.MIN_DEPTH, maxD = CONFIG.MAX_DEPTH;
-  const flipD = CONFIG.DEPTH_FLIP_Y, flipC = CONFIG.CAMERA_FLIP_Y;
+  const NB = 1.5;                                    // neighbour distance (cells) for surface tangents
 
   for (let r = 0; r < rows; r++) {
-    const v = (r + jy) / rows;                 // normalized view coords: origin top-left
-    const dv = flipD ? 1 - v : v;
-    const ndcY = 1 - 2 * v;
-    const cy = Math.min(ch - 1, ((flipC ? v : 1 - v) * ch) | 0);
+    const v = (r + jy) / rows;                       // normalized view coords: origin top-left
     for (let c = 0; c < cols; c++) {
       const u = (c + jx) / cols;
       if (torch) {
         const dx = (u - 0.5) * aspect, dy = v - 0.5;
         if (dx * dx + dy * dy > tr2) continue;
       }
-      const nx = M[0] * u + M[4] * dv + M[12];
-      const ny = M[1] * u + M[5] * dv + M[13];
-      if (nx < 0 || ny < 0 || nx >= 1 || ny >= 1) continue;
-      const d = data[((ny * dh) | 0) * dw + ((nx * dw) | 0)] * rv;
+      const d = depthAt(u, v);
       if (!(d > minD) || d > maxD) continue;
+      unproject(u, v, d);
+      const px = ox, py = oy, pz = oz;
 
-      // unproject: ray through the pixel, scaled to the measured z-depth
-      const ndcX = 2 * u - 1;
-      const hx = iP[0] * ndcX + iP[4] * ndcY - iP[8] + iP[12];
-      const hy = iP[1] * ndcX + iP[5] * ndcY - iP[9] + iP[13];
-      const hz = iP[2] * ndcX + iP[6] * ndcY - iP[10] + iP[14];
-      const k = -d / hz;                        // hw cancels out
-      const vx = hx * k, vy = hy * k, vz = -d;
-      const wx = T[0] * vx + T[4] * vy + T[8] * vz + T[12];
-      const wy = T[1] * vx + T[5] * vy + T[9] * vz + T[13];
-      const wz = T[2] * vx + T[6] * vy + T[10] * vz + T[14];
+      // Surface tangents (one grid cell along +u and +v), from neighbouring depth.
+      // Across a depth edge, fall back to a camera-facing frame.
+      let tux, tuy, tuz, tvx, tvy, tvz;
+      const cell = d * cellPerMetre;
+      const dR = depthAt(u + du * NB, v), dD = depthAt(u, v + dvs * NB);
+      const tol = 0.04 + 0.12 * d;
+      if (dR > 0 && dD > 0 && Math.abs(dR - d) < tol && Math.abs(dD - d) < tol) {
+        unproject(u + du * NB, v, dR);
+        tux = (ox - px) / NB; tuy = (oy - py) / NB; tuz = (oz - pz) / NB;
+        unproject(u, v + dvs * NB, dD);
+        tvx = (ox - px) / NB; tvy = (oy - py) / NB; tvz = (oz - pz) / NB;
+        // keep grazing-angle tangents from exploding
+        const lu = Math.hypot(tux, tuy, tuz), lv = Math.hypot(tvx, tvy, tvz), cap = cell * 3;
+        if (lu > cap) { const k = cap / lu; tux *= k; tuy *= k; tuz *= k; }
+        if (lv > cap) { const k = cap / lv; tvx *= k; tvy *= k; tvz *= k; }
+      } else {
+        tux = T[0] * cell; tuy = T[1] * cell; tuz = T[2] * cell;      // camera right
+        tvx = -T[4] * cell; tvy = -T[5] * cell; tvz = -T[6] * cell;   // camera down
+      }
 
-      const ci = (cy * cw + Math.min(cw - 1, (u * cw) | 0)) * 4;
-      addSample(wx, wy, wz, pix[ci], pix[ci + 1], pix[ci + 2], d * radiusPerMetre, now);
+      // Image edges: luminance gradient across half a cell. Splats stretch along the
+      // contour (perpendicular to the gradient) and thin across it.
+      const gu = lumAt(u + du * 0.5, v) - lumAt(u - du * 0.5, v);
+      const gv = lumAt(u, v + dvs * 0.5) - lumAt(u, v - dvs * 0.5);
+      const gm = Math.hypot(gu, gv);
+      let edge = (gm - 6) / 50; edge = edge < 0 ? 0 : edge > 1 ? 1 : edge;
+      let eu = 1, ev = 0;
+      if (gm > 1e-3) { eu = -gv / gm; ev = gu / gm; }
+      const major = ov * (1 + stretch * edge);
+      const minor = ov / (1 + 0.9 * edge);
+      const ax = (eu * tux + ev * tvx) * major, ay = (eu * tuy + ev * tvy) * major, az = (eu * tuz + ev * tvz) * major;
+      const bx = (-ev * tux + eu * tvx) * minor, by = (-ev * tuy + eu * tvy) * minor, bz = (-ev * tuz + eu * tvz) * minor;
+
+      // colour: small 2x2 average to calm sensor noise
+      const i0 = pixAt(u, v), i1 = pixAt(u + du * 0.25, v + dvs * 0.25);
+      const cr = (cPix[i0] + cPix[i1]) >> 1, cg = (cPix[i0 + 1] + cPix[i1 + 1]) >> 1, cb = (cPix[i0 + 2] + cPix[i1 + 2]) >> 1;
+
+      addSample(px, py, pz, cr, cg, cb, cell * ov, ax, ay, az, bx, by, bz, now);
     }
   }
 
-  if (mode === M_STILL) carve(view, data, dw, dh, rv, M, P);
+  if (mode === M_STILL) carve(view, data, cDW, cDH, cRV, cM, P);
 }
 
 // Still mode: if the depth sensor now sees *through* a splat, whatever made it has moved.
@@ -738,7 +864,7 @@ function onFrame(t, frame) {
   splatCam.matrixWorldInverse.fromArray(view.transform.inverse.matrix);
 
   const L = LOOKS[look];
-  const soft = L.shape === 0;
+  const soft = L.shape === 0 || L.shape === 3;     // soft + contour are blended; dots/pixels are hard
   const viaOIT = soft && useOIT;
   splatMesh.material = soft ? softMat : opaqueMat;
   uniforms.uNow.value = now;
@@ -975,7 +1101,9 @@ function exportPLY() {
   new Uint8Array(buf).set(head);
   const dv = new DataView(buf);
   const SH_C0 = 0.28209479177387814;
-  const sigmaK = sizeScale / Math.sqrt(8);   // shader falloff exp(-4 r^2) => sigma = radius / sqrt(8)
+  // Each splat is exported as an oriented Gaussian: its two surface axes become the
+  // first two scales, a thin third axis along the surface normal, and a quaternion.
+  const sigmaK = sizeScale * 0.42;   // axis length -> gaussian sigma (matches the contour falloff)
   let o = head.length;
   for (let i = 0; i < high; i++) {
     const m4 = i * 4;
@@ -985,10 +1113,39 @@ function exportPLY() {
     const r = sCol[m4], g = sCol[m4 + 1], b = sCol[m4 + 2];
     let a = 0.9;
     if (mode === M_STILL) a *= Math.min(1, Math.max(0.1, sMisc[m4 + 2]));
-    const ls = Math.log(Math.max(1e-5, rad * sigmaK));
-    const vals = [sPos[p3], sPos[p3 + 1], sPos[p3 + 2], 0, 0, 0,
+    // orthonormal frame e1 (contour), e2 (across), e3 (normal)
+    let ax = sAxA[p3], ay = sAxA[p3 + 1], az = sAxA[p3 + 2];
+    let bx = sAxB[p3], by = sAxB[p3 + 1], bz = sAxB[p3 + 2];
+    let la = Math.hypot(ax, ay, az);
+    if (la < 1e-6) { ax = rad; ay = 0; az = 0; la = rad; bx = 0; by = rad; bz = 0; }
+    ax /= la; ay /= la; az /= la;
+    const dp = bx * ax + by * ay + bz * az;
+    bx -= dp * ax; by -= dp * ay; bz -= dp * az;
+    let lb = Math.hypot(bx, by, bz);
+    if (lb < 1e-6) {                         // degenerate: any perpendicular
+      if (Math.abs(ax) < 0.9) { bx = 0; by = -az; bz = ay; } else { bx = -az; by = 0; bz = ax; }
+      const l = Math.hypot(bx, by, bz); bx /= l; by /= l; bz /= l; lb = la * 0.5;
+    } else { bx /= lb; by /= lb; bz /= lb; }
+    const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    // rotation matrix columns (a, b, n) -> quaternion (w, x, y, z)
+    const m00 = ax, m10 = ay, m20 = az, m01 = bx, m11 = by, m21 = bz, m02 = nx, m12 = ny, m22 = nz;
+    let qw, qx, qy, qz;
+    const tr = m00 + m11 + m22;
+    if (tr > 0) {
+      const S = Math.sqrt(tr + 1) * 2; qw = 0.25 * S; qx = (m21 - m12) / S; qy = (m02 - m20) / S; qz = (m10 - m01) / S;
+    } else if (m00 > m11 && m00 > m22) {
+      const S = Math.sqrt(1 + m00 - m11 - m22) * 2; qw = (m21 - m12) / S; qx = 0.25 * S; qy = (m01 + m10) / S; qz = (m02 + m20) / S;
+    } else if (m11 > m22) {
+      const S = Math.sqrt(1 + m11 - m00 - m22) * 2; qw = (m02 - m20) / S; qx = (m01 + m10) / S; qy = 0.25 * S; qz = (m12 + m21) / S;
+    } else {
+      const S = Math.sqrt(1 + m22 - m00 - m11) * 2; qw = (m10 - m01) / S; qx = (m02 + m20) / S; qy = (m12 + m21) / S; qz = 0.25 * S;
+    }
+    const s0 = Math.log(Math.max(1e-5, la * sigmaK));
+    const s1 = Math.log(Math.max(1e-5, lb * sigmaK));
+    const s2 = Math.log(Math.max(1e-5, Math.min(la, lb) * sigmaK * 0.15));
+    const vals = [sPos[p3], sPos[p3 + 1], sPos[p3 + 2], nx, ny, nz,
       (r / 255 - 0.5) / SH_C0, (g / 255 - 0.5) / SH_C0, (b / 255 - 0.5) / SH_C0,
-      Math.log(a / (1 - a)), ls, ls, ls, 1, 0, 0, 0];
+      Math.log(a / (1 - a)), s0, s1, s2, qw, qx, qy, qz];
     for (let k = 0; k < vals.length; k++) { dv.setFloat32(o, vals[k], true); o += 4; }
     dv.setUint8(o++, r); dv.setUint8(o++, g); dv.setUint8(o++, b);
   }
