@@ -22,6 +22,12 @@ const CONFIG = {
   MEMORY_SECONDS: 60,      // how long memory mode takes to fully soften a splat
   STILL_CARVE_PER_CAPTURE: 25000, // still mode: splats checked against free space per capture
   STILL_COLOR_TOL: 70,     // still mode: colour change (sum of |dRGB|) that counts as "moved"
+  SCATTER_RADIUS: 0.45,    // metres: how far around the phone splats get pushed aside
+  SCATTER_HEAL: 1.6,       // seconds: how fast the hole you leave behind fills back in
+  TRAIL_SPACING: 0.22,     // metres between remembered phone positions (the tunnel you walk)
+  FALL_SECONDS: 2.2,       // gravity: time for everything to hit the floor
+  RISE_SECONDS: 1.8,       // gravity off: time to fly back into place
+  STATUE_DENSITY: 1.6,     // statues sample this much finer than normal captures
   DEPTH_FLIP_Y: false,     // flip if geometry appears mirrored top/bottom
   CAMERA_FLIP_Y: false,    // flip if colours appear mirrored top/bottom
 };
@@ -62,6 +68,10 @@ const saveMenu = $('saveMenu');
 const torchEl = $('torch');
 const toastEl = $('toast');
 const infoEl = $('info');
+const statueBtn = $('statueBtn');
+const gravityBtn = $('gravityBtn');
+const scatterBtn = $('scatterBtn');
+const flashEl = $('flash');
 
 // ---------------------------------------------------------------------------
 // State
@@ -75,6 +85,13 @@ let sizeScale = 1;           // pinch
 let inXR = false;
 let trackingLost = false;
 let snapRequested = false;
+let statueRequested = false;
+let statueCap = false;       // true while capture() is freezing a statue
+let statues = 0;
+let scatterOn = true;
+let scatterLevel = 1;        // eases toggling on/off
+let fall = 0, fallTarget = 0; // gravity: 0 = in place, 1 = on the floor
+let lastFrameNow = 0;
 
 let session = null;
 let refSpace = null;
@@ -134,6 +151,7 @@ function hRemoveAt(slot) {
 }
 
 function unlinkSplat(idx) {
+  if (sKey[idx] < 0) return;               // statue: never in the hash
   const slot = hFind(sKey[idx], sHome[idx]);
   if (hVal[slot] === idx) hRemoveAt(slot);
 }
@@ -213,7 +231,24 @@ function addSample(x, y, z, r, g, b, radius, ax, ay, az, bx, by, bz, now) {
   markDirty(idx);
 }
 
+// Statue splats skip the voxel hash, so new captures never merge into them,
+// fade them (memory) or carve them (still). Stability 2 marks them.
+function addStatue(x, y, z, r, g, b, radius, ax, ay, az, bx, by, bz, now) {
+  const idx = allocSplat();
+  sKey[idx] = -1;
+  const c4 = idx * 4, p3 = idx * 3;
+  sPos[p3] = x; sPos[p3 + 1] = y; sPos[p3 + 2] = z;
+  sAxA[p3] = ax; sAxA[p3 + 1] = ay; sAxA[p3 + 2] = az;
+  sAxB[p3] = bx; sAxB[p3 + 1] = by; sAxB[p3 + 2] = bz;
+  sCol[c4] = r; sCol[c4 + 1] = g; sCol[c4 + 2] = b; sCol[c4 + 3] = 255;
+  sMisc[c4] = radius; sMisc[c4 + 1] = now; sMisc[c4 + 2] = 2; sMisc[c4 + 3] = Math.random();
+  sCount[idx] = 1;
+  live++;
+  markDirty(idx);
+}
+
 function clearAll() {
+  statues = 0;
   hVal.fill(-1);
   high = 0; live = 0; ring = 0; freeTop = 0; carveCursor = 0;
   dirty.fill(0); anyDirty = false;
@@ -238,6 +273,11 @@ const uniforms = {
   uShape: { value: 1 },
   uShapeSize: { value: 1 },
   uColour: { value: 0 },
+  uFall: { value: 0 },
+  uFloor: { value: -1.4 },
+  uScatterR: { value: CONFIG.SCATTER_RADIUS },
+  uTrail: { value: Array.from({ length: 12 }, () => new THREE.Vector4()) },
+  uTrailBound: { value: new THREE.Vector4() },
 };
 
 const SPLAT_VS = /* glsl */`
@@ -245,6 +285,9 @@ precision highp float;
 uniform mat4 modelViewMatrix;
 uniform mat4 projectionMatrix;
 uniform float uNow, uScale, uMode, uPx, uMemory, uShapeSize, uColour, uShape;
+uniform float uFall, uFloor, uScatterR;
+uniform vec4 uTrail[12];     // recent phone positions (xyz) and how hard each still pushes (w)
+uniform vec4 uTrailBound;    // sphere around the whole trail: most splats skip the loop
 in vec3 position;
 in vec3 iPos;
 in vec3 iAxA;
@@ -283,7 +326,59 @@ void main() {
   float a = 0.9;
   float sharp = 4.0;
   vec3 p = iPos;
-  if (uMode > 0.5 && uMode < 1.5) {            // memory: swell and soften with age
+  vec3 A = iAxA, B = iAxB;
+  bool statue = stab > 1.5;
+
+  // gravity: each splat drops (accelerating) to the floor after a random delay,
+  // spreading outward like poured sand and lying flat when it lands.
+  // Going back, the same curve runs in reverse: a fast launch, a soft arrival.
+  if (uFall > 0.0) {
+    float s = clamp((uFall - seed * 0.55) / 0.45, 0.0, 1.0);
+    float s2 = s * s;
+    float land = min(uFloor + 0.04 * fract(seed * 91.7), p.y);
+    float h = p.y - land;
+    float ang = seed * 43.98;
+    vec2 spread = vec2(cos(ang), sin(ang)) * h * 0.25 * fract(seed * 37.3);
+    p = vec3(p.x + spread.x * s2, mix(p.y, land, s2), p.z + spread.y * s2);
+    vec3 fa = vec3(A.x, 0.0, A.z);
+    float la = length(A), lb = length(B);
+    fa = dot(fa, fa) > 1e-8 ? normalize(fa) : vec3(cos(ang), 0.0, sin(ang));
+    A = mix(A, fa * la, s);
+    B = mix(B, cross(vec3(0.0, 1.0, 0.0), fa) * lb, s);
+  }
+
+  // scatter: the phone (and where it was a moment ago) pushes splats out of the way;
+  // as those remembered positions fade, the splats drift back home.
+  if (uTrailBound.w > 0.0) {
+    vec3 q = p - uTrailBound.xyz;
+    if (dot(q, q) < uTrailBound.w * uTrailBound.w) {
+      vec3 disp = vec3(0.0);
+      vec3 jit = fract(vec3(seed * 53.1, seed * 17.3, seed * 29.9));
+      for (int k = 0; k < 12; k++) {
+        vec4 tp = uTrail[k];
+        if (tp.w <= 0.0) continue;
+        vec3 d = p - tp.xyz;
+        float dist = length(d);
+        float f = 1.0 - dist / uScatterR;
+        if (f <= 0.0) continue;
+        vec3 n = d / max(dist, 1e-3);
+        vec3 sw = cross(n, vec3(0.0, 1.0, 0.0));
+        disp += (n * (0.7 + 0.3 * jit.x) + sw * (jit.y - 0.5) * 1.4 + vec3(0.0, (jit.z - 0.4) * 0.7, 0.0))
+              * f * uScatterR * tp.w;
+      }
+      float L = length(disp);
+      if (L > 1e-5) {
+        float cap = uScatterR * 0.95;
+        if (L > cap) disp *= cap / L;
+        disp += sin(uNow * vec3(2.3, 3.1, 2.7) + seed * 60.0) * 0.06 * min(L / uScatterR, 1.0) * uScatterR;
+        p += disp;
+      }
+    }
+  }
+
+  if (statue) {
+    // frozen: ignores memory fade and still-mode doubt
+  } else if (uMode > 0.5 && uMode < 1.5) {     // memory: swell and soften with age
     float m = smoothstep(0.0, uMemory, age);
     grow *= 1.0 + 2.6 * m;
     sharp = mix(5.0, 1.3, m);
@@ -300,7 +395,7 @@ void main() {
   float z = max(-mv.z, 0.01);
   if (uShape > 2.5) {
     // contour: an ellipse lying on the surface, long axis along the image edge
-    vec3 A = iAxA * grow, B = iAxB * grow;
+    A *= grow; B *= grow;
     float px = max(length(A), length(B)) * uPx / z;
     if (px < 0.8) { float k = px / 0.8; a *= k; float g = 0.8 / max(px, 1e-4); A *= g; B *= g; }
     gl_Position = projectionMatrix * modelViewMatrix * vec4(p + position.x * A + position.y * B, 1.0);
@@ -319,7 +414,7 @@ void main() {
   } else if (uColour > 1.5 && uColour < 2.5) {   // depth: distance from the phone right now
     col = grad(1.0 - clamp((z - 0.3) / 3.5, 0.0, 1.0));
   } else if (uColour > 2.5 && uColour < 3.5) {   // height: contour bands every 40 cm
-    col = gradLoop(iPos.y / 0.4);
+    col = gradLoop(p.y / 0.4);
   } else if (uColour > 3.5) {                    // gradient map of the camera's brightness
     col = grad(dot(iCol.rgb, vec3(0.299, 0.587, 0.114)) * 1.15);
   }
@@ -709,8 +804,9 @@ function capture(view, depth, camTex, now) {
 
   const tanX = 1 / P[0], tanY = 1 / P[5];
   let cols, rows;
-  if (tanX <= tanY) { cols = CONFIG.SAMPLES_ACROSS; rows = Math.round(cols * tanY / tanX); }
-  else { rows = CONFIG.SAMPLES_ACROSS; cols = Math.round(rows * tanX / tanY); }
+  const across = Math.round(CONFIG.SAMPLES_ACROSS * (statueCap ? CONFIG.STATUE_DENSITY : 1));
+  if (tanX <= tanY) { cols = across; rows = Math.round(cols * tanY / tanX); }
+  else { rows = across; cols = Math.round(rows * tanX / tanY); }
   const du = 1 / cols, dvs = 1 / rows;
   const cellPerMetre = 2 * tanX / cols;              // world size of one grid cell at 1 m
   const ov = CONFIG.SPLAT_OVERLAP;
@@ -720,7 +816,7 @@ function capture(view, depth, camTex, now) {
   const jx = (0.5 + jitterN * 0.7548776662466927) % 1;
   const jy = (0.5 + jitterN * 0.5698402909980532) % 1;
 
-  const torch = mode === M_TORCH;
+  const torch = mode === M_TORCH && !statueCap;
   const aspect = tanX / tanY;
   const tr2 = CONFIG.TORCH_RADIUS * CONFIG.TORCH_RADIUS;
   const minD = CONFIG.MIN_DEPTH, maxD = CONFIG.MAX_DEPTH;
@@ -776,11 +872,12 @@ function capture(view, depth, camTex, now) {
       const i0 = pixAt(u, v), i1 = pixAt(u + du * 0.25, v + dvs * 0.25);
       const cr = (cPix[i0] + cPix[i1]) >> 1, cg = (cPix[i0 + 1] + cPix[i1 + 1]) >> 1, cb = (cPix[i0 + 2] + cPix[i1 + 2]) >> 1;
 
-      addSample(px, py, pz, cr, cg, cb, cell * ov, ax, ay, az, bx, by, bz, now);
+      if (statueCap) addStatue(px, py, pz, cr, cg, cb, cell * ov, ax, ay, az, bx, by, bz, now);
+      else addSample(px, py, pz, cr, cg, cb, cell * ov, ax, ay, az, bx, by, bz, now);
     }
   }
 
-  if (mode === M_STILL) carve(view, data, cDW, cDH, cRV, cM, P);
+  if (mode === M_STILL && !statueCap) carve(view, data, cDW, cDH, cRV, cM, P);
 }
 
 // Still mode: if the depth sensor now sees *through* a splat, whatever made it has moved.
@@ -794,7 +891,7 @@ function carve(view, data, dw, dh, rv, M, P) {
     if (carveCursor >= high) carveCursor = 0;
     const i = carveCursor++;
     const m4 = i * 4;
-    if (sMisc[m4] <= 0) continue;
+    if (sMisc[m4] <= 0 || sMisc[m4 + 2] > 1.5) continue;   // dead or statue
     const p3 = i * 3;
     const x = sPos[p3], y = sPos[p3 + 1], z = sPos[p3 + 2];
     const vx = V[0] * x + V[4] * y + V[8] * z + V[12];
@@ -834,8 +931,14 @@ function onFrame(t, frame) {
   const view = pose.views[0];
   const layer = s.renderState.baseLayer;
   const now = clockNow();
+  const dt = Math.min(0.1, Math.max(0, now - lastFrameNow));
+  lastFrameNow = now;
+  stepPhysics(view.transform.matrix, now, dt);
 
-  const wantCapture = !paused && !trackingLost && t - lastCaptureT >= 1000 / CONFIG.CAPTURE_HZ - 4;
+  // no capturing while the world is on the floor (it would land there instantly)
+  const wantStatue = statueRequested && !trackingLost && fall === 0;
+  const wantCapture = wantStatue ||
+    (!paused && !trackingLost && fall === 0 && t - lastCaptureT >= 1000 / CONFIG.CAPTURE_HZ - 4);
   const wantSnap = snapRequested;
   let camTex = null;
   if ((wantCapture || wantSnap) && view.camera) {
@@ -846,7 +949,15 @@ function onFrame(t, frame) {
     try { depth = frame.getDepthInformation(view); } catch (e) { depth = null; }
     if (depth && depth.data) {
       lastCaptureT = t;
+      statueCap = wantStatue;
       capture(view, depth, camTex, now);
+      if (wantStatue) {
+        statueCap = false;
+        statueRequested = false;
+        statues++;
+        flash();
+        toast('frozen');
+      }
     }
   }
 
@@ -891,6 +1002,79 @@ function onFrame(t, frame) {
   }
 
   updateHud(t);
+}
+
+// ---------------------------------------------------------------------------
+// Physics: scatter trail + gravity (all the motion happens in the vertex shader;
+// the CPU only feeds it a few numbers per frame)
+// ---------------------------------------------------------------------------
+const TRAIL = 12;
+const trailPos = new Float32Array(TRAIL * 3);
+const trailT = new Float32Array(TRAIL).fill(-1e9);
+let trailHead = 0;
+const floorSample = new Float32Array(20000);
+
+function stepPhysics(T, now, dt) {
+  // ease scatter on/off
+  const target = scatterOn ? 1 : 0;
+  scatterLevel += Math.sign(target - scatterLevel) * Math.min(Math.abs(target - scatterLevel), dt * 1.5);
+
+  // gravity
+  if (fall !== fallTarget) {
+    const rate = fallTarget > fall ? 1 / CONFIG.FALL_SECONDS : 1 / CONFIG.RISE_SECONDS;
+    fall = fallTarget > fall ? Math.min(fallTarget, fall + dt * rate) : Math.max(fallTarget, fall - dt * rate);
+  }
+  uniforms.uFall.value = fall;
+
+  // trail: slot 0 is the phone right now; the rest are earlier positions, fading out
+  const cx = T[12], cy = T[13], cz = T[14];
+  const h3 = trailHead * 3;
+  const dx = cx - trailPos[h3], dy = cy - trailPos[h3 + 1], dz = cz - trailPos[h3 + 2];
+  if (dx * dx + dy * dy + dz * dz > CONFIG.TRAIL_SPACING * CONFIG.TRAIL_SPACING) {
+    trailHead = (trailHead + 1) % (TRAIL - 1);
+    const n3 = trailHead * 3;
+    trailPos[n3] = cx; trailPos[n3 + 1] = cy; trailPos[n3 + 2] = cz;
+    trailT[trailHead] = now;
+  }
+  const u = uniforms.uTrail.value;
+  const R = CONFIG.SCATTER_RADIUS;
+  if (scatterLevel <= 0) { uniforms.uTrailBound.value.w = 0; return; }
+  u[0].set(cx, cy, cz, scatterLevel);
+  let sx = cx, sy = cy, sz = cz, n = 1;
+  for (let k = 0; k < TRAIL - 1; k++) {
+    const age = now - trailT[k];
+    let w = Math.exp(-age / CONFIG.SCATTER_HEAL);
+    if (w < 0.02) w = 0;
+    const k3 = k * 3;
+    u[k + 1].set(trailPos[k3], trailPos[k3 + 1], trailPos[k3 + 2], w * scatterLevel);
+    if (w > 0) { sx += trailPos[k3]; sy += trailPos[k3 + 1]; sz += trailPos[k3 + 2]; n++; }
+  }
+  sx /= n; sy /= n; sz /= n;
+  let r = 0;
+  for (let k = 0; k < TRAIL; k++) {
+    if (u[k].w <= 0) continue;
+    const d = Math.hypot(u[k].x - sx, u[k].y - sy, u[k].z - sz);
+    if (d > r) r = d;
+  }
+  uniforms.uTrailBound.value.set(sx, sy, sz, r + R);
+}
+
+// Floor height: a low percentile of everything scanned (robust to a few stray points).
+function estimateFloor() {
+  let n = 0;
+  const step = Math.max(1, Math.floor(high / floorSample.length));
+  for (let i = 0; i < high && n < floorSample.length; i += step) {
+    if (sMisc[i * 4] > 0) floorSample[n++] = sPos[i * 3 + 1];
+  }
+  if (n === 0) return -1.4;
+  const sub = floorSample.subarray(0, n);
+  sub.sort();
+  return sub[Math.floor(n * 0.03)];
+}
+
+function flash() {
+  flashEl.classList.add('on');
+  requestAnimationFrame(() => requestAnimationFrame(() => flashEl.classList.remove('on')));
 }
 
 // Final splat image onto a target: either the resolved OIT buffers, or the
@@ -940,6 +1124,7 @@ async function startXR() {
   }
   s.addEventListener('end', onSessionEnd);
   inXR = true;
+  document.body.classList.add('xr');
   lastDepthBuf = null;
   startEl.hidden = true;
   $('infoBtnStart').hidden = true;
@@ -952,7 +1137,10 @@ async function startXR() {
 function onSessionEnd() {
   session = null;
   inXR = false;
+  document.body.classList.remove('xr');
   paused = false;
+  statueRequested = false;
+  clearTimeout(countdownTimer); countdownTimer = 0;
   hudEl.hidden = true;
   startEl.hidden = false;
   $('infoBtnStart').hidden = false;
@@ -968,14 +1156,18 @@ let hudText = '';
 function updateHud(t) {
   if (t - lastHudT < 250) return;
   lastHudT = t;
-  const state = trackingLost ? 'finding the floor' : paused ? 'paused' : 'capturing';
-  const text = `${live.toLocaleString('en-US')} splats · ${MODES[mode]} · ${state}`;
+  const state = trackingLost ? 'finding the floor'
+    : fall > 0 ? (fallTarget ? (fall < 1 ? 'falling' : 'fallen') : 'rising')
+    : paused ? 'paused' : 'capturing';
+  const st = statues ? ` · ${statues} ${statues === 1 ? 'statue' : 'statues'}` : '';
+  const text = `${live.toLocaleString('en-US')} splats${st} · ${MODES[mode]} · ${state}`;
   if (text !== hudText) { hudText = text; readoutEl.textContent = text; }
 }
 
 let toastTimer = 0;
-function toast(msg, ms = 1400) {
+function toast(msg, ms = 1400, big = false) {
   toastEl.textContent = msg;
+  toastEl.classList.toggle('big', big);
   toastEl.classList.add('on');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toastEl.classList.remove('on'), ms);
@@ -1005,11 +1197,44 @@ eyeBtn.addEventListener('click', () => {
   $('eyeOff').hidden = feedOn;
 });
 
+// statue: 3, 2, 1, freeze
+let countdownTimer = 0;
+statueBtn.addEventListener('click', () => {
+  if (countdownTimer || statueRequested) return;
+  if (fall > 0) { toast('not while everything is on the floor'); return; }
+  let n = 3;
+  const tick = () => {
+    if (n > 0) { toast(String(n), 900, true); n--; countdownTimer = setTimeout(tick, 750); }
+    else { countdownTimer = 0; statueRequested = true; }
+  };
+  tick();
+});
+
+gravityBtn.addEventListener('click', () => {
+  if (fallTarget === 0) {
+    if (live === 0) { toast('nothing to drop yet'); return; }
+    if (fall === 0) uniforms.uFloor.value = estimateFloor();
+    fallTarget = 1;
+  } else {
+    fallTarget = 0;
+  }
+  gravityBtn.classList.toggle('on', fallTarget === 1);
+  lastHudT = 0;
+});
+
+scatterBtn.addEventListener('click', () => {
+  scatterOn = !scatterOn;
+  scatterBtn.textContent = scatterOn ? 'scatter on' : 'scatter off';
+  scatterBtn.classList.toggle('on', scatterOn);
+});
+
 let clearArmed = 0;
 clearBtn.addEventListener('click', () => {
   if (clearArmed) {
     clearTimeout(clearArmed); clearArmed = 0;
     clearAll();
+    fall = 0; fallTarget = 0;
+    gravityBtn.classList.remove('on');
     clearBtn.textContent = 'clear';
     toast('cleared');
   } else {

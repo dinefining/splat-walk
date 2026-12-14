@@ -1,5 +1,11 @@
 :root {
   --ink: #f2eee4;
+  /* safe-area insets. In AR the overlay is drawn edge to edge, right under the
+     camera hole, and Chrome often reports these as 0 there, so body.xr adds a floor. */
+  --st: env(safe-area-inset-top, 0px);
+  --sb: env(safe-area-inset-bottom, 0px);
+  --sl: env(safe-area-inset-left, 0px);
+  --sr: env(safe-area-inset-right, 0px);
   --shadow: 0 0 2px rgba(0, 0, 0, 0.95), 0 1px 4px rgba(0, 0, 0, 0.7);
   --pad: 14px;
 }
@@ -17,6 +23,15 @@ html, body {
 }
 
 [hidden] { display: none !important; }
+
+body.xr { --st: max(env(safe-area-inset-top, 0px), 40px); --sb: max(env(safe-area-inset-bottom, 0px), 12px); }
+@media (orientation: landscape) {
+  body.xr {
+    --st: max(env(safe-area-inset-top, 0px), 8px);
+    --sl: max(env(safe-area-inset-left, 0px), 40px);
+    --sr: max(env(safe-area-inset-right, 0px), 40px);
+  }
+}
 
 /* dom-overlay root: must stay transparent so the AR view shows through */
 #app {
@@ -72,8 +87,8 @@ a { color: inherit; }
 
 #topleft {
   position: absolute;
-  top: calc(env(safe-area-inset-top) + var(--pad));
-  left: calc(env(safe-area-inset-left) + var(--pad));
+  top: calc(var(--st) + var(--pad));
+  left: calc(var(--sl) + var(--pad));
   display: flex;
   align-items: center;
   gap: 4px;
@@ -82,8 +97,8 @@ a { color: inherit; }
 
 #topright {
   position: absolute;
-  top: calc(env(safe-area-inset-top) + var(--pad) - 8px);
-  right: calc(env(safe-area-inset-right) + var(--pad) - 10px);
+  top: calc(var(--st) + var(--pad) - 8px);
+  right: calc(var(--sr) + var(--pad) - 10px);
   display: flex;
   align-items: center;
 }
@@ -92,18 +107,41 @@ a { color: inherit; }
 
 #bottomleft {
   position: absolute;
-  left: calc(env(safe-area-inset-left) + var(--pad) - 10px);
-  bottom: calc(env(safe-area-inset-bottom) + var(--pad));
+  left: calc(var(--sl) + var(--pad) - 10px);
+  bottom: calc(var(--sb) + var(--pad));
   display: flex;
   flex-direction: column;
   align-items: flex-start;
 }
 #bottomleft button { font-size: 20px; padding: 3px 10px; opacity: 0.8; }
 #modeBtn { font-size: 22px !important; opacity: 1 !important; }
+
+#bottomright {
+  position: absolute;
+  right: calc(var(--sr) + var(--pad) - 10px);
+  bottom: calc(var(--sb) + var(--pad) + 40px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+#bottomright button { font-size: 20px; padding: 3px 10px; opacity: 0.8; }
+#bottomright button.on { opacity: 1; }
+#gravityBtn.on { text-decoration: underline; text-underline-offset: 4px; }
+
+#flash {
+  position: absolute;
+  inset: 0;
+  background: #fff;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.6s ease-out;
+}
+#flash.on { opacity: 0.85; transition: none; }
+#toast.big { font-size: 64px; }
 #eyeBtn {
   position: absolute;
-  right: calc(env(safe-area-inset-right) + var(--pad) - 10px);
-  bottom: calc(env(safe-area-inset-bottom) + var(--pad) - 4px);
+  right: calc(var(--sr) + var(--pad) - 10px);
+  bottom: calc(var(--sb) + var(--pad) - 4px);
   line-height: 0;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
 }
@@ -120,8 +158,8 @@ a { color: inherit; }
 }
 #infoBtnStart {
   position: absolute;
-  right: calc(env(safe-area-inset-right) + var(--pad));
-  bottom: calc(env(safe-area-inset-bottom) + var(--pad));
+  right: calc(var(--sr) + var(--pad));
+  bottom: calc(var(--sb) + var(--pad));
 }
 
 #torch {
@@ -140,7 +178,7 @@ a { color: inherit; }
   position: absolute;
   left: 0;
   right: 0;
-  bottom: calc(env(safe-area-inset-bottom) + 70px);
+  bottom: calc(var(--sb) + 70px);
   text-align: center;
   font-size: 20px;
   opacity: 0;
@@ -163,6 +201,8 @@ a { color: inherit; }
   background: rgba(0, 0, 0, 0.82);
   border: 1px solid rgba(242, 238, 228, 0.25);
   padding: 8px 18px;
+  max-height: calc(100% - 20px);
+  overflow-y: auto;
   font-size: 19px;
   line-height: 1.15;
 }
